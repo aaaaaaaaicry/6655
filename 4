@@ -1,0 +1,677 @@
+import discord
+from discord import MediaGalleryItem, UnfurledMediaItem
+from discord.ext import commands
+from discord.ui import (
+    LayoutView, Container, Section,
+    TextDisplay, Separator,
+    ActionRow, Button, Thumbnail, MediaGallery
+)
+
+TOKEN = "
+PREFIX = "!"
+
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
+
+# ─── SESSÕES ──────────────────────────────────────────────────────────────────
+sessions: dict[int, dict] = {}
+
+def get_session(user_id: int) -> dict:
+    if user_id not in sessions:
+        sessions[user_id] = {
+            "title": "",
+            "description": "",
+            "color": "#5865F2",
+            "footer": "",
+            "image": "",
+            "thumbnail": "",
+            "author": "",
+            "url": "",
+            "blocks": [],   # blocos V2 extras
+            "buttons": [],  # botões de ação [ {label, url, style, custom_id} ]
+        }
+    return sessions[user_id]
+
+
+def color_int(hex_str: str) -> int:
+    try:
+        return int(hex_str.lstrip("#"), 16)
+    except Exception:
+        return 0x5865F2
+
+
+def build_blocks_for_send(blocks: list) -> list:
+    items = []
+    for b in blocks:
+        if b["type"] == "separator":
+            sp = discord.SeparatorSpacing.large if b.get("spacing") == "large" else discord.SeparatorSpacing.small
+            items.append(Separator(spacing=sp))
+        elif b["type"] == "text":
+            items.append(TextDisplay(b["content"]))
+        elif b["type"] == "gallery":
+            gi = [MediaGalleryItem(media=UnfurledMediaItem(url=u)) for u in b["urls"]]
+            items.append(MediaGallery(*gi))
+    return items
+
+
+def blocks_summary(blocks: list) -> str:
+    if not blocks:
+        return "-# *nenhum*"
+    lines = []
+    for i, b in enumerate(blocks, 1):
+        if b["type"] == "separator":
+            lines.append(f"-# `{i}.` ➖ Separator {'grande' if b.get('spacing')=='large' else 'pequeno'}")
+        elif b["type"] == "text":
+            txt = b["content"][:40] + "…" if len(b["content"]) > 40 else b["content"]
+            lines.append(f"-# `{i}.` 💬 {txt}")
+        elif b["type"] == "gallery":
+            lines.append(f"-# `{i}.` 🖼️ Galeria ({len(b['urls'])} img)")
+    return "\n".join(lines)
+
+
+def buttons_summary(buttons: list) -> str:
+    if not buttons:
+        return "-# *nenhum*"
+    lines = []
+    for i, b in enumerate(buttons, 1):
+        tipo = "🔗 Link" if b.get("url") else "🔘 Ação"
+        lines.append(f"-# `{i}.` {tipo} — **{b['label']}**")
+    return "\n".join(lines)
+
+
+# ─── MODALS ───────────────────────────────────────────────────────────────────
+
+class TitleModal(discord.ui.Modal, title="✏️ Título"):
+    campo = discord.ui.TextInput(label="Título", max_length=256, required=False, placeholder="Título do embed")
+    url   = discord.ui.TextInput(label="URL clicável (opcional)", required=False, placeholder="https://...")
+
+    def __init__(self, view_ref: "EmbedBuilderView"):
+        super().__init__()
+        self.view_ref = view_ref
+        d = get_session(view_ref.author.id)
+        self.campo.default = d["title"]
+        self.url.default   = d["url"]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        d = get_session(self.view_ref.author.id)
+        d["title"] = self.campo.value
+        d["url"]   = self.url.value or ""
+        await interaction.response.edit_message(view=EmbedBuilderView(self.view_ref.author, self.view_ref.guild))
+
+
+class DescModal(discord.ui.Modal, title="📝 Descrição"):
+    campo = discord.ui.TextInput(
+        label="Descrição", style=discord.TextStyle.long,
+        max_length=4000, required=False,
+        placeholder="Suporta **markdown**, > quotes, `código`..."
+    )
+
+    def __init__(self, view_ref: "EmbedBuilderView"):
+        super().__init__()
+        self.view_ref = view_ref
+        self.campo.default = get_session(view_ref.author.id)["description"]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        get_session(self.view_ref.author.id)["description"] = self.campo.value
+        await interaction.response.edit_message(view=EmbedBuilderView(self.view_ref.author, self.view_ref.guild))
+
+
+class ColorModal(discord.ui.Modal, title="🎨 Cor"):
+    campo = discord.ui.TextInput(label="Cor HEX", max_length=7, placeholder="#5865F2")
+
+    def __init__(self, view_ref: "EmbedBuilderView"):
+        super().__init__()
+        self.view_ref = view_ref
+        self.campo.default = get_session(view_ref.author.id)["color"]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        val = self.campo.value.strip()
+        if not val.startswith("#"):
+            val = "#" + val
+        try:
+            int(val.lstrip("#"), 16)
+        except ValueError:
+            return await interaction.response.send_message("❌ Cor inválida! Ex: `#FF5733`", ephemeral=True)
+        get_session(self.view_ref.author.id)["color"] = val
+        await interaction.response.edit_message(view=EmbedBuilderView(self.view_ref.author, self.view_ref.guild))
+
+
+class ImagesModal(discord.ui.Modal, title="🖼️ Imagens"):
+    img   = discord.ui.TextInput(label="Imagem grande (inferior)", required=False, placeholder="https://...")
+    thumb = discord.ui.TextInput(label="Thumbnail (canto superior direito)", required=False, placeholder="https://...")
+
+    def __init__(self, view_ref: "EmbedBuilderView"):
+        super().__init__()
+        self.view_ref = view_ref
+        d = get_session(view_ref.author.id)
+        self.img.default   = d["image"]
+        self.thumb.default = d["thumbnail"]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        d = get_session(self.view_ref.author.id)
+        d["image"]     = self.img.value or ""
+        d["thumbnail"] = self.thumb.value or ""
+        await interaction.response.edit_message(view=EmbedBuilderView(self.view_ref.author, self.view_ref.guild))
+
+
+class MetaModal(discord.ui.Modal, title="👤 Autor & Footer"):
+    author = discord.ui.TextInput(label="Autor", required=False, max_length=256, placeholder="Nome do autor")
+    footer = discord.ui.TextInput(label="Footer", required=False, max_length=2048, placeholder="Rodapé do embed")
+
+    def __init__(self, view_ref: "EmbedBuilderView"):
+        super().__init__()
+        self.view_ref = view_ref
+        d = get_session(view_ref.author.id)
+        self.author.default = d["author"]
+        self.footer.default = d["footer"]
+
+    async def on_submit(self, interaction: discord.Interaction):
+        d = get_session(self.view_ref.author.id)
+        d["author"] = self.author.value or ""
+        d["footer"] = self.footer.value or ""
+        await interaction.response.edit_message(view=EmbedBuilderView(self.view_ref.author, self.view_ref.guild))
+
+
+class AddTextBlockModal(discord.ui.Modal, title="💬 Bloco de Texto"):
+    campo = discord.ui.TextInput(
+        label="Texto (suporta markdown)",
+        style=discord.TextStyle.long, max_length=4000,
+        placeholder="**negrito**, *itálico*, `código`, > quote..."
+    )
+
+    def __init__(self, view_ref: "BlocksView"):
+        super().__init__()
+        self.view_ref = view_ref
+
+    async def on_submit(self, interaction: discord.Interaction):
+        get_session(self.view_ref.author.id)["blocks"].append({"type": "text", "content": self.campo.value})
+        await interaction.response.edit_message(view=BlocksView(self.view_ref.author, self.view_ref.guild))
+
+
+class AddGalleryModal(discord.ui.Modal, title="🖼️ Galeria"):
+    urls = discord.ui.TextInput(
+        label="URLs (1 por linha, máx 4)",
+        style=discord.TextStyle.long, max_length=2000,
+        placeholder="https://exemplo.com/img1.png\nhttps://exemplo.com/img2.png"
+    )
+
+    def __init__(self, view_ref: "BlocksView"):
+        super().__init__()
+        self.view_ref = view_ref
+
+    async def on_submit(self, interaction: discord.Interaction):
+        raw = [u.strip() for u in self.urls.value.strip().splitlines() if u.strip()][:4]
+        if not raw:
+            return await interaction.response.send_message("❌ Nenhuma URL válida.", ephemeral=True)
+        get_session(self.view_ref.author.id)["blocks"].append({"type": "gallery", "urls": raw})
+        await interaction.response.edit_message(view=BlocksView(self.view_ref.author, self.view_ref.guild))
+
+
+class AddButtonModal(discord.ui.Modal, title="🔘 Adicionar Botão"):
+    label    = discord.ui.TextInput(label="Texto do botão", max_length=80, placeholder="Clique aqui")
+    url      = discord.ui.TextInput(label="URL (deixe vazio para botão de ação)", required=False, placeholder="https://...")
+    style_in = discord.ui.TextInput(
+        label="Estilo (1=Cinza 2=Azul 3=Verde 4=Vermelho)",
+        max_length=1, required=False, placeholder="2"
+    )
+
+    def __init__(self, view_ref: "ButtonsView"):
+        super().__init__()
+        self.view_ref = view_ref
+
+    async def on_submit(self, interaction: discord.Interaction):
+        label = self.label.value.strip()
+        url   = self.url.value.strip() or None
+        raw_style = self.style_in.value.strip()
+
+        style_map = {"1": discord.ButtonStyle.secondary, "2": discord.ButtonStyle.primary,
+                     "3": discord.ButtonStyle.success,   "4": discord.ButtonStyle.danger}
+        style = style_map.get(raw_style, discord.ButtonStyle.primary)
+
+        if url:
+            style = discord.ButtonStyle.link
+
+        btn_data = {"label": label, "url": url, "style": style}
+        get_session(self.view_ref.author.id)["buttons"].append(btn_data)
+        await interaction.response.edit_message(view=ButtonsView(self.view_ref.author, self.view_ref.guild))
+
+
+# ─── BUTTONS MANAGER VIEW (V1 normal) ─────────────────────────────────────────
+
+class ButtonsView(discord.ui.View):
+    def __init__(self, author: discord.Member, guild: discord.Guild):
+        super().__init__(timeout=300)
+        self.author = author
+        self.guild  = guild
+
+        buttons = get_session(author.id)["buttons"]
+        summary = buttons_summary(buttons)
+
+        # Botões de gerenciamento (V1 normal)
+        self.add_item(discord.ui.Button(label="➕ Adicionar botão", style=discord.ButtonStyle.primary, custom_id="add_btn", row=0))
+        self.add_item(discord.ui.Button(label="🗑️ Remover último",  style=discord.ButtonStyle.danger,  custom_id="rem_btn", row=0))
+        self.add_item(discord.ui.Button(label="🧹 Limpar tudo",     style=discord.ButtonStyle.danger,  custom_id="clr_btn", row=0))
+        self.add_item(discord.ui.Button(label="⬅️ Voltar",          style=discord.ButtonStyle.secondary, custom_id="bck_btn", row=1))
+
+        # Atribui callbacks
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                if item.custom_id == "add_btn": item.callback = self.on_add
+                elif item.custom_id == "rem_btn": item.callback = self.on_remove
+                elif item.custom_id == "clr_btn": item.callback = self.on_clear
+                elif item.custom_id == "bck_btn": item.callback = self.on_back
+
+        self._summary = summary
+        self._count   = len(buttons)
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id != self.author.id:
+            await i.response.send_message("❌ Não é seu painel.", ephemeral=True)
+            return False
+        return True
+
+    async def on_add(self, i: discord.Interaction):
+        await i.response.send_modal(AddButtonModal(self))
+
+    async def on_remove(self, i: discord.Interaction):
+        btns = get_session(self.author.id)["buttons"]
+        if btns: btns.pop()
+        await i.response.edit_message(content=self._make_content(), view=ButtonsView(self.author, self.guild))
+
+    async def on_clear(self, i: discord.Interaction):
+        get_session(self.author.id)["buttons"].clear()
+        await i.response.edit_message(content=self._make_content(), view=ButtonsView(self.author, self.guild))
+
+    async def on_back(self, i: discord.Interaction):
+        await i.response.edit_message(content=self._make_content_builder(), view=EmbedBuilderView(self.author, self.guild))
+
+    def _make_content(self):
+        buttons = get_session(self.author.id)["buttons"]
+        summary = buttons_summary(buttons)
+        return (
+            f"### 🔘 Botões de Ação ({len(buttons)}/5)\n"
+            f"{summary}\n\n"
+            f"-# Estilo: 1=Cinza · 2=Azul · 3=Verde · 4=Vermelho · URL=Link"
+        )
+
+    def _make_content_builder(self):
+        return _builder_content(get_session(self.author.id))
+
+
+# ─── BLOCKS MANAGER VIEW (V1 normal) ─────────────────────────────────────────
+
+class BlocksView(discord.ui.View):
+    def __init__(self, author: discord.Member, guild: discord.Guild):
+        super().__init__(timeout=300)
+        self.author = author
+        self.guild  = guild
+
+        self.add_item(discord.ui.Button(label="➖ Separator pequeno", style=discord.ButtonStyle.secondary, custom_id="sep_s", row=0))
+        self.add_item(discord.ui.Button(label="➖ Separator grande",  style=discord.ButtonStyle.secondary, custom_id="sep_l", row=0))
+        self.add_item(discord.ui.Button(label="💬 Bloco de Texto",    style=discord.ButtonStyle.primary,   custom_id="add_t", row=0))
+        self.add_item(discord.ui.Button(label="🖼️ Galeria",          style=discord.ButtonStyle.primary,   custom_id="add_g", row=0))
+        self.add_item(discord.ui.Button(label="🗑️ Remover último",   style=discord.ButtonStyle.danger,    custom_id="rem",   row=1))
+        self.add_item(discord.ui.Button(label="🧹 Limpar tudo",       style=discord.ButtonStyle.danger,    custom_id="clr",   row=1))
+        self.add_item(discord.ui.Button(label="⬅️ Voltar",            style=discord.ButtonStyle.secondary, custom_id="bck",   row=1))
+
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                cbs = {
+                    "sep_s": self.on_sep_small, "sep_l": self.on_sep_large,
+                    "add_t": self.on_add_text,  "add_g": self.on_add_gallery,
+                    "rem":   self.on_remove,    "clr":   self.on_clear,
+                    "bck":   self.on_back,
+                }
+                item.callback = cbs[item.custom_id]
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id != self.author.id:
+            await i.response.send_message("❌ Não é seu painel.", ephemeral=True)
+            return False
+        return True
+
+    def _content(self):
+        d = get_session(self.author.id)
+        return (
+            f"### 🧩 Blocos Component V2 ({len(d['blocks'])})\n"
+            f"{blocks_summary(d['blocks'])}"
+        )
+
+    async def on_sep_small(self, i):
+        get_session(self.author.id)["blocks"].append({"type": "separator", "spacing": "small"})
+        await i.response.edit_message(content=self._content(), view=BlocksView(self.author, self.guild))
+
+    async def on_sep_large(self, i):
+        get_session(self.author.id)["blocks"].append({"type": "separator", "spacing": "large"})
+        await i.response.edit_message(content=self._content(), view=BlocksView(self.author, self.guild))
+
+    async def on_add_text(self, i):
+        await i.response.send_modal(AddTextBlockModal(self))
+
+    async def on_add_gallery(self, i):
+        await i.response.send_modal(AddGalleryModal(self))
+
+    async def on_remove(self, i):
+        bl = get_session(self.author.id)["blocks"]
+        if bl: bl.pop()
+        await i.response.edit_message(content=self._content(), view=BlocksView(self.author, self.guild))
+
+    async def on_clear(self, i):
+        get_session(self.author.id)["blocks"].clear()
+        await i.response.edit_message(content=self._content(), view=BlocksView(self.author, self.guild))
+
+    async def on_back(self, i):
+        d = get_session(self.author.id)
+        await i.response.edit_message(content=_builder_content(d), view=EmbedBuilderView(self.author, self.guild))
+
+
+# ─── CHANNEL SELECT (V1) ──────────────────────────────────────────────────────
+
+class ChannelSelectView(discord.ui.View):
+    def __init__(self, author: discord.Member, data: dict, guild: discord.Guild):
+        super().__init__(timeout=60)
+        self.author = author
+        self.data   = data
+        self.guild  = guild
+
+        ch = discord.ui.ChannelSelect(
+            placeholder="📡 Selecione o canal",
+            channel_types=[discord.ChannelType.text],
+            custom_id="ch",
+        )
+        ch.callback = self.on_channel
+        cancel = discord.ui.Button(label="Cancelar", style=discord.ButtonStyle.danger, custom_id="cancel")
+        cancel.callback = self.on_cancel
+        self.add_item(ch)
+        self.add_item(cancel)
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id != self.author.id:
+            await i.response.send_message("❌ Não é seu painel.", ephemeral=True)
+            return False
+        return True
+
+    async def on_channel(self, interaction: discord.Interaction):
+        channel = self.guild.get_channel(int(interaction.data["values"][0]))
+        if not channel:
+            return await interaction.response.send_message("❌ Canal não encontrado.", ephemeral=True)
+
+        d = self.data
+        blocks_items = build_blocks_for_send(d.get("blocks", []))
+
+        # ── Monta o Container V2 ───────────────────────────────────────────────
+        children = []
+
+        if d.get("author"):
+            children.append(TextDisplay(f"-# 👤 {d['author']}"))
+
+        title_text = ""
+        if d.get("title"):
+            title_text = f"## [{d['title']}]({d['url']})" if d.get("url") else f"## {d['title']}"
+
+        if d.get("thumbnail") and title_text:
+            children.append(Section(
+                TextDisplay(title_text),
+                accessory=Thumbnail(media=UnfurledMediaItem(url=d["thumbnail"]))
+            ))
+        elif d.get("thumbnail"):
+            children.append(Section(
+                TextDisplay("​"),
+                accessory=Thumbnail(media=UnfurledMediaItem(url=d["thumbnail"]))
+            ))
+        elif title_text:
+            children.append(TextDisplay(title_text))
+
+        if d.get("description"):
+            children.append(TextDisplay(d["description"]))
+
+        if d.get("image"):
+            children.append(MediaGallery(
+                MediaGalleryItem(media=UnfurledMediaItem(url=d["image"]))
+            ))
+
+        if d.get("footer"):
+            children.append(Separator(spacing=discord.SeparatorSpacing.small))
+            children.append(TextDisplay(f"-# {d['footer']}"))
+
+        children.extend(blocks_items)
+
+        # Botões de ação adicionados pelo usuário
+        btns = d.get("buttons", [])
+        if btns:
+            row_btns = []
+            for b in btns[:5]:
+                if b.get("url"):
+                    row_btns.append(Button(label=b["label"], style=discord.ButtonStyle.link, url=b["url"]))
+                else:
+                    btn = Button(label=b["label"], style=b.get("style", discord.ButtonStyle.primary))
+                    row_btns.append(btn)
+            children.append(ActionRow(*row_btns))
+
+        class SendView(LayoutView):
+            pass
+
+        sv = SendView(timeout=None)
+        sv.add_item(Container(*children, accent_color=color_int(d["color"])))
+
+        try:
+            await channel.send(view=sv)
+            await interaction.response.edit_message(content=f"✅ Enviado em {channel.mention}!", view=None)
+        except discord.Forbidden:
+            await interaction.response.send_message(f"❌ Sem permissão em {channel.mention}.", ephemeral=True)
+        except Exception as e:
+            await interaction.response.send_message(f"❌ Erro: `{e}`", ephemeral=True)
+
+    async def on_cancel(self, i: discord.Interaction):
+        await i.response.edit_message(content="❌ Cancelado.", view=None)
+
+
+# ─── HELPER: texto do painel principal ────────────────────────────────────────
+
+def _builder_content(d: dict) -> str:
+    desc_prev = (d['description'][:60] + "…") if len(d.get('description','')) > 60 else (d.get('description') or '*vazio*')
+    return (
+        f"### 🛠️ Embed Builder\n"
+        f"> 🔤 **Título:** {d.get('title') or '*vazio*'}\n"
+        f"> 📝 **Descrição:** {desc_prev}\n"
+        f"> 🎨 **Cor:** `{d.get('color','#5865F2')}`\n"
+        f"> 👤 **Autor:** {d.get('author') or '*vazio*'} · 📌 **Footer:** {d.get('footer') or '*vazio*'}\n"
+        f"> 🖼️ Imagem: {'✅' if d.get('image') else '—'} · Thumbnail: {'✅' if d.get('thumbnail') else '—'}\n"
+        f"> 🧩 Blocos V2: **{len(d.get('blocks',[]))}** · 🔘 Botões: **{len(d.get('buttons',[]))}**\n"
+        f"-# Apenas você vê isto."
+    )
+
+
+# ─── MAIN EMBED BUILDER VIEW (V1 puro) ────────────────────────────────────────
+
+class EmbedBuilderView(discord.ui.View):
+    def __init__(self, author: discord.Member, guild: discord.Guild):
+        super().__init__(timeout=300)
+        self.author = author
+        self.guild  = guild
+
+        # Linha 0 — editar campos
+        self.add_item(discord.ui.Button(label="✏️ Título",      style=discord.ButtonStyle.primary,   custom_id="bt", row=0))
+        self.add_item(discord.ui.Button(label="📝 Descrição",   style=discord.ButtonStyle.primary,   custom_id="bd", row=0))
+        self.add_item(discord.ui.Button(label="🎨 Cor",          style=discord.ButtonStyle.primary,   custom_id="bc", row=0))
+        self.add_item(discord.ui.Button(label="🖼️ Imagens",     style=discord.ButtonStyle.secondary, custom_id="bi", row=0))
+        self.add_item(discord.ui.Button(label="👤 Autor/Footer", style=discord.ButtonStyle.secondary, custom_id="bm", row=0))
+
+        # Linha 1 — ações
+        d = get_session(author.id)
+        self.add_item(discord.ui.Button(label=f"🧩 Blocos ({len(d['blocks'])})",  style=discord.ButtonStyle.secondary, custom_id="bb", row=1))
+        self.add_item(discord.ui.Button(label=f"🔘 Botões ({len(d['buttons'])})", style=discord.ButtonStyle.secondary, custom_id="bu", row=1))
+        self.add_item(discord.ui.Button(label="📤 Enviar",  style=discord.ButtonStyle.success, custom_id="bs", row=1))
+        self.add_item(discord.ui.Button(label="🔄 Resetar", style=discord.ButtonStyle.danger,  custom_id="br", row=1))
+        self.add_item(discord.ui.Button(label="❌ Fechar",   style=discord.ButtonStyle.danger,  custom_id="bx", row=1))
+
+        cbs = {
+            "bt": self.on_title,  "bd": self.on_desc,   "bc": self.on_color,
+            "bi": self.on_images, "bm": self.on_meta,   "bb": self.on_blocks,
+            "bu": self.on_buttons,"bs": self.on_send,   "br": self.on_reset,
+            "bx": self.on_close,
+        }
+        for item in self.children:
+            if isinstance(item, discord.ui.Button):
+                item.callback = cbs[item.custom_id]
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id != self.author.id:
+            await i.response.send_message("❌ Não é seu painel.", ephemeral=True)
+            return False
+        return True
+
+    async def on_title(self, i):
+        await i.response.send_modal(TitleModal(self))
+
+    async def on_desc(self, i):
+        await i.response.send_modal(DescModal(self))
+
+    async def on_color(self, i):
+        await i.response.send_modal(ColorModal(self))
+
+    async def on_images(self, i):
+        await i.response.send_modal(ImagesModal(self))
+
+    async def on_meta(self, i):
+        await i.response.send_modal(MetaModal(self))
+
+    async def on_blocks(self, interaction: discord.Interaction):
+        d = get_session(self.author.id)
+        content = f"### 🧩 Blocos Component V2 ({len(d['blocks'])})\n{blocks_summary(d['blocks'])}"
+        await interaction.response.edit_message(content=content, view=BlocksView(self.author, self.guild))
+
+    async def on_buttons(self, interaction: discord.Interaction):
+        d = get_session(self.author.id)
+        content = (
+            f"### 🔘 Botões de Ação ({len(d['buttons'])}/5)\n"
+            f"{buttons_summary(d['buttons'])}\n\n"
+            f"-# Estilo: 1=Cinza · 2=Azul · 3=Verde · 4=Vermelho · URL=Link automático"
+        )
+        await interaction.response.edit_message(content=content, view=ButtonsView(self.author, self.guild))
+
+    async def on_send(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            "📡 Selecione o canal:",
+            view=ChannelSelectView(self.author, get_session(self.author.id), self.guild),
+            ephemeral=True
+        )
+
+    async def on_reset(self, interaction: discord.Interaction):
+        sessions.pop(self.author.id, None)
+        d = get_session(self.author.id)
+        await interaction.response.edit_message(content=_builder_content(d), view=EmbedBuilderView(self.author, self.guild))
+
+    async def on_close(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(content="-# Painel fechado.", view=None)
+
+
+# ─── HELP (V1 puro) ───────────────────────────────────────────────────────────
+
+class HelpView(discord.ui.View):
+    def __init__(self, author: discord.Member, prefix: str):
+        super().__init__(timeout=120)
+        self.author = author
+        close = discord.ui.Button(label="❌ Fechar", style=discord.ButtonStyle.danger, custom_id="hc")
+        close.callback = self.on_close
+        self.add_item(close)
+
+    async def interaction_check(self, i: discord.Interaction) -> bool:
+        if i.user.id != self.author.id:
+            await i.response.send_message("❌ Não é seu painel.", ephemeral=True)
+            return False
+        return True
+
+    async def on_close(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(content="-# Fechado.", view=None)
+
+
+def _help_content(prefix: str) -> str:
+    return (
+        f"## 📖 Embed Bot — Ajuda\n"
+        f"-# Prefix: `{prefix}`\n\n"
+        f"**`{prefix}embed`** / **`{prefix}e`**\n"
+        f"> Abre o painel de criação *(só você vê)*.\n"
+        f"> Preview do estado atual sempre visível.\n"
+        f"> Escolhe o canal ao clicar em 📤 Enviar.\n\n"
+        f"**`{prefix}deletemsg <ID>`** / **`{prefix}del`**\n"
+        f"> Apaga mensagem pelo ID. Requer **Manage Messages**.\n\n"
+        f"**`{prefix}ajuda`** / **`{prefix}help`**\n"
+        f"> Esta mensagem.\n\n"
+        f"### ✏️ Campos\n"
+        f"> 🔤 Título + URL · 📝 Descrição · 🎨 Cor HEX\n"
+        f"> 🖼️ Imagem + Thumbnail · 👤 Autor · 📌 Footer\n\n"
+        f"### 🔘 Botões de ação\n"
+        f"> Adicione até **5 botões** na mensagem enviada.\n"
+        f"> Pode ser link externo ou botão de ação.\n\n"
+        f"### 🧩 Blocos Component V2\n"
+        f"> ➖ Separator · 💬 Texto · 🖼️ Galeria\n"
+    )
+
+
+# ─── COMMANDS ─────────────────────────────────────────────────────────────────
+
+@bot.command(name="embed", aliases=["e"])
+async def embed_cmd(ctx: commands.Context):
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    if ctx.guild is None:
+        return await ctx.send("❌ Use em um servidor.")
+    d = get_session(ctx.author.id)
+    await ctx.send(content=_builder_content(d), view=EmbedBuilderView(ctx.author, ctx.guild), ephemeral=True)
+
+
+@bot.command(name="deletemsg", aliases=["del"])
+@commands.has_permissions(manage_messages=True)
+async def delete_msg(ctx: commands.Context, msg_id: int):
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    try:
+        msg = await ctx.channel.fetch_message(msg_id)
+        await msg.delete()
+        await ctx.send(f"🗑️ Mensagem `{msg_id}` apagada!", delete_after=4)
+    except discord.NotFound:
+        await ctx.send("❌ Mensagem não encontrada.", delete_after=4)
+    except discord.Forbidden:
+        await ctx.send("❌ Sem permissão.", delete_after=4)
+
+
+@bot.command(name="ajuda", aliases=["help", "h"])
+async def help_cmd(ctx: commands.Context):
+    try:
+        await ctx.message.delete()
+    except Exception:
+        pass
+    await ctx.send(content=_help_content(PREFIX), view=HelpView(ctx.author, PREFIX), ephemeral=True)
+
+
+# ─── EVENTS ───────────────────────────────────────────────────────────────────
+
+@bot.event
+async def on_ready():
+    print(f"✅ Online como {bot.user} (ID: {bot.user.id})")
+    await bot.change_presence(activity=discord.Activity(
+        type=discord.ActivityType.watching, name=f"{PREFIX}ajuda | Embed Builder"
+    ))
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error):
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("❌ Sem permissão.", delete_after=5)
+    elif isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(f"❌ Argumento faltando. Use `{PREFIX}ajuda`.", delete_after=5)
+    elif isinstance(error, commands.CommandNotFound):
+        pass
+    else:
+        await ctx.send(f"❌ Erro: `{error}`", delete_after=8)
+
+
+if __name__ == "__main__":
+    bot.run(TOKEN)
+
