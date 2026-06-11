@@ -7,7 +7,7 @@ from discord.ui import (
     ActionRow, Button, Thumbnail, MediaGallery
 )
 
-TOKEN = "SEU_TOKEN_AQUI"
+TOKEN = ""
 PREFIX = "!"
 
 intents = discord.Intents.default()
@@ -114,10 +114,13 @@ class TitleModal(discord.ui.Modal, title="✏️ Título"):
 
 class DescModal(discord.ui.Modal, title="📝 Descrição"):
     campo = discord.ui.TextInput(
-        label="Descrição", style=discord.TextStyle.long,
-        max_length=4000, placeholder="Suporta **markdown**, > quotes, `código`..."
+        label="Descrição",
+        style=discord.TextStyle.long,
+        max_length=4000,
+        required=False,
+        placeholder="Suporta **markdown**, > quotes, `código`..."
     )
-
+    
     def __init__(self, user_id: int, view_ref):
         super().__init__()
         self.user_id  = user_id
@@ -184,12 +187,14 @@ class MetaModal(discord.ui.Modal, title="👤 Autor & Footer"):
         self.author.default = d["author"]
         self.footer.default = d["footer"]
 
-    async def on_submit(self, interaction: discord.Interaction):
-        d = get_session(self.user_id)
-        d["author"] = self.author.value or ""
-        d["footer"] = self.footer.value or ""
-        new_view = EmbedBuilderView(self.view_ref.author, self.view_ref.guild)
-        await interaction.response.edit_message(view=new_view)
+async def on_submit(self, interaction: discord.Interaction):
+    d = get_session(self.user_id)
+
+    d["author"] = self.author.value or ""
+    d["footer"] = self.footer.value or ""
+
+    new_view = EmbedBuilderView(self.view_ref.author, self.view_ref.guild)
+    await interaction.response.edit_message(view=new_view)
 
 
 class AddTextBlockModal(discord.ui.Modal, title="💬 Bloco de Texto"):
@@ -617,6 +622,7 @@ class HelpView(LayoutView):
 # ─── COMMANDS ─────────────────────────────────────────────────────────────────
 
 @bot.command(name="embed", aliases=["e"])
+@commands.has_permissions(administrator=True)
 async def embed_cmd(ctx: commands.Context):
     try:
         await ctx.message.delete()
